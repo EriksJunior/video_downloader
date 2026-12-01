@@ -5,6 +5,7 @@ const { mkdir, readFile, writeFile, access, rename, unlink, copyFile } = require
 const { constants, existsSync } = require('fs');
 const { execFile } = require('child_process');
 const { promisify } = require('util');
+const { StringDecoder } = require('string_decoder');
 const youtubeDlExec = require('youtube-dl-exec');
 const youtubedl = process.env.FRAMEGRAB_YT_DLP_PATH
   ? youtubeDlExec.create(process.env.FRAMEGRAB_YT_DLP_PATH)
@@ -161,6 +162,15 @@ async function ensureYouTubeAudioCompatible(file, directory, job) {
     throw new Error('Nao foi possivel localizar o arquivo baixado para verificar o audio.');
   }
 
+  try {
+    await access(file, constants.R_OK);
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error('O arquivo baixado nao foi encontrado para verificar o audio. Confira a pasta de destino.');
+    }
+    throw error;
+  }
+
   const { stdout } = await execFileAsync('ffprobe', [
     '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=codec_name',
     '-of', 'json', file
@@ -208,6 +218,7 @@ function errorMessage(error) {
 
   if (/URL valida|URL deve|endereco nao e permitido/i.test(error.message || '')) return error.message;
   if (/^Nao foi possivel verificar ou converter o audio para AAC/.test(error.message || '')) return error.message;
+  if (/^O arquivo baixado nao foi encontrado/.test(error.message || '')) return error.message;
   if (/unsupported url/i.test(output)) return 'Esse site ou endereco nao e suportado.';
   if (/private|sign in|login|cookies/i.test(output)) return 'O video exige acesso ou nao esta publico.';
   if (/not available|unavailable|removed/i.test(output)) return 'O video nao esta disponivel.';
@@ -383,6 +394,7 @@ app.post('/api/downloads', async (req, res) => {
       noPlaylist: true,
       newline: true,
       progress: true,
+      encoding: 'utf-8',
       format: tiktok ? tiktokFormat : (clip ? directFormat : (isYouTubeUrl(url) ? youtubeFormat : regularFormat)),
       mergeOutputFormat: 'mp4',
       output: path.join(destinationDirectory, `%(title).160B [%(id)s]${suffix}.%(ext)s`),
@@ -429,25 +441,33 @@ app.post('/api/downloads', async (req, res) => {
       }
     };
 
-    const outputReader = () => {
+    const outputReader = (stream) => {
+      const decoder = new StringDecoder('utf8');
       let buffer = '';
-      return (chunk) => {
-        buffer += chunk.toString();
+      stream?.on('data', (chunk) => {
+        buffer += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         const lines = buffer.split(/\r?\n/);
         buffer = lines.pop();
         lines.forEach(processLine);
+      });
+      return () => {
+        buffer += decoder.end();
+        if (buffer) processLine(buffer.replace(/\r$/, ''));
       };
     };
 
-    downloadProcess.stdout?.on('data', outputReader());
-    downloadProcess.stderr?.on('data', outputReader());
+    const finishStdout = outputReader(downloadProcess.stdout);
+    const finishStderr = outputReader(downloadProcess.stderr);
     await downloadProcess;
+    finishStdout();
+    finishStderr();
 
     if (isYouTubeUrl(url)) {
       try {
         const compatibleFile = await ensureYouTubeAudioCompatible(downloadedFile, destinationDirectory, job);
         job.filename = path.basename(compatibleFile);
       } catch (error) {
+        if (/^O arquivo baixado nao foi encontrado/.test(error.message || '')) throw error;
         throw new Error(`Nao foi possivel verificar ou converter o audio para AAC. Confira se FFmpeg e FFprobe estao instalados. ${error.message}`);
       }
     }

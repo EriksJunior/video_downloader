@@ -8,6 +8,7 @@ const vm = require('node:vm');
 const testDirectory = path.join(__dirname, 'downloads');
 
 async function createServer(info, audioCodec = 'aac', filename = 'video.mp4', startOptions = {}) {
+  const { outputChunks, missingFile, ...serverOptions } = startOptions;
   const routes = new Map();
   const downloads = [];
   const commands = [];
@@ -40,7 +41,9 @@ async function createServer(info, audioCodec = 'aac', filename = 'video.mp4', st
     downloads.push({ url, options, spawnOptions });
     const stdout = new EventEmitter();
     const result = new Promise((resolve) => process.nextTick(() => {
-      stdout.emit('data', `__FILE__:${path.join(testDirectory, filename)}\n`);
+      for (const chunk of outputChunks || [`__FILE__:${path.join(testDirectory, filename)}\n`]) {
+        stdout.emit('data', chunk);
+      }
       resolve();
     }));
     result.stdout = stdout;
@@ -59,7 +62,13 @@ async function createServer(info, audioCodec = 'aac', filename = 'video.mp4', st
         readFile: async () => JSON.stringify({ downloadDirectory: testDirectory, configured: true }),
         writeFile: async (...args) => { settingsWrites.push(args); },
         mkdir: async () => {},
-        access: async () => {},
+        access: async (file) => {
+          if (missingFile && file === path.join(testDirectory, filename)) {
+            const error = new Error('Arquivo nao encontrado');
+            error.code = 'ENOENT';
+            throw error;
+          }
+        },
         rename: async (...args) => { fileOperations.push(['rename', ...args]); },
         copyFile: async (...args) => { fileOperations.push(['copyFile', ...args]); },
         unlink: async (...args) => { fileOperations.push(['unlink', ...args]); }
@@ -83,12 +92,13 @@ async function createServer(info, audioCodec = 'aac', filename = 'video.mp4', st
     },
     __dirname,
     module: serverModule,
+    Buffer,
     URL,
     process,
     console,
     setTimeout
   }, { filename: 'server.js' });
-  await serverModule.exports.startServer(startOptions);
+  await serverModule.exports.startServer(serverOptions);
 
   async function request(route, body) {
     let status = 200;
@@ -156,6 +166,7 @@ test('YouTube prioriza audio AAC e verifica o arquivo final', async () => {
   const download = await server.request('POST /api/downloads', { url, quality: '1080' });
   assert.equal(server.downloads[0].options.format,
     'bestvideo[height<=1080]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]');
+  assert.equal(server.downloads[0].options.encoding, 'utf-8');
   assert.equal(server.commands[0].command, 'ffprobe');
   assert.equal(server.commands.some(({ command }) => command === 'ffmpeg'), false);
   assert.equal((await server.request('GET /api/downloads/:id', { id: download.response.id })).response.status,
@@ -166,6 +177,23 @@ test('YouTube prioriza audio AAC e verifica o arquivo final', async () => {
 
   const invalid = await server.request('POST /api/downloads', { url, quality: 'best' });
   assert.equal(invalid.status, 400);
+});
+
+test('YouTube preserva caracteres UTF-8 no caminho mesmo entre blocos de saida', async () => {
+  const filename = 'GTA 6 – All Hulk Missions [abc123].mp4';
+  const output = Buffer.from(`__FILE__:${path.join(testDirectory, filename)}\n`);
+  const split = output.indexOf(Buffer.from('–')) + 1;
+  const server = await createServer({}, 'aac', filename, {
+    outputChunks: [output.subarray(0, split), output.subarray(split)]
+  });
+  const result = await server.request('POST /api/downloads', {
+    url: 'https://www.youtube.com/watch?v=abc123', quality: '720'
+  });
+
+  assert.equal(server.commands[0].args.at(-1), path.join(testDirectory, filename));
+  const job = await server.request('GET /api/downloads/:id', { id: result.response.id });
+  assert.equal(job.response.status, 'completed');
+  assert.equal(job.response.filename, filename);
 });
 
 test('YouTube converte Opus para AAC sem recodificar o video', async () => {
@@ -204,6 +232,17 @@ test('falha com mensagem util quando nao e possivel verificar o audio do YouTube
   const job = await server.request('GET /api/downloads/:id', { id: result.response.id });
   assert.equal(job.response.status, 'failed');
   assert.match(job.response.error, /FFmpeg e FFprobe/);
+});
+
+test('informa quando o arquivo baixado nao existe antes de executar o FFprobe', async () => {
+  const server = await createServer({}, 'aac', 'video.mp4', { missingFile: true });
+  const result = await server.request('POST /api/downloads', {
+    url: 'https://www.youtube.com/watch?v=abc123', quality: '720'
+  });
+  const job = await server.request('GET /api/downloads/:id', { id: result.response.id });
+  assert.equal(job.response.status, 'failed');
+  assert.match(job.response.error, /arquivo baixado nao foi encontrado/);
+  assert.equal(server.commands.length, 0);
 });
 
 test('informa quando o TikTok bloqueia o acesso ao video pela rede', async () => {
